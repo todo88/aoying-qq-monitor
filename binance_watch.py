@@ -89,6 +89,10 @@ class BinanceError(Exception):
         self.code = code
 
 
+class HistoryWindowTooLarge(BinanceError):
+    """The public records need to be queried over a shorter time range."""
+
+
 def portfolio_id(value):
     value = value.strip()
     if re.fullmatch(r"[0-9]{1,30}", value):
@@ -158,7 +162,7 @@ def request_data(path, payload=None):
     return data
 
 
-def fetch_records(pid, days, *, start=None, end=None, require_complete=False):
+def fetch_records(pid, days, *, start=None, end=None, require_complete=False, split_at=None):
     detail = request_data(f"/detail?portfolioId={pid}")
     if detail.get("portfolioType") != "PUBLIC" or str(detail.get("leadPortfolioId")) != pid:
         raise BinanceError("币安未确认该 ID 对应公开合约组合，采集已停止")
@@ -184,10 +188,12 @@ def fetch_records(pid, days, *, start=None, end=None, require_complete=False):
         page = result.get("list")
         if not isinstance(page, list) or any(not isinstance(row, dict) for row in page):
             raise BinanceError("币安最新记录的格式已变化")
-        yield from page
         count += len(page)
         cursor = result.get("indexValue")
         total = result.get("total")
+        if split_at is not None and (count >= split_at or (type(total) is int and total >= split_at)):
+            raise HistoryWindowTooLarge("记录密集，需要缩短查询时段", retry_after=60)
+        yield from page
         if not page or cursor in (None, "", -1, "-1", 0, "0"):
             return
         if type(total) is int and count >= total:
@@ -201,7 +207,7 @@ def fetch_records(pid, days, *, start=None, end=None, require_complete=False):
         payload["indexValue"] = cursor
         time.sleep(1)
     if require_complete:
-        raise BinanceError("本轮达到分页上限，稍后重新扫描", retry_after=60)
+        raise HistoryWindowTooLarge("本轮达到分页上限，需要缩短查询时段", retry_after=60)
     logging.warning("达到本轮分页上限（%d 页），本轮只保存已读取的记录", MAX_PAGES)
 
 

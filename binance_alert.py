@@ -21,7 +21,9 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
-from binance_watch import BinanceError, DAY_MS, DEFAULT_PORTFOLIO, fetch_records, portfolio_id
+from binance_watch import (
+    BinanceError, DAY_MS, DEFAULT_PORTFOLIO, HistoryWindowTooLarge, fetch_records, portfolio_id,
+)
 from trade_report import beijing_label, order_timestamp, trade_action
 
 
@@ -182,25 +184,34 @@ def prepare_state(db):
     """)
 
 
-def snapshot(db, pid, end):
+def snapshot_start(db, pid, end):
     state = db.execute("SELECT latest_scan FROM monitor WHERE portfolio = ?", (pid,)).fetchone()
     start = max(end - 7 * DAY_MS, state[0] - OVERLAP_MS) if state else end - DAY_MS
     if start >= end:
         raise BinanceError("本机时间早于上次扫描，请检查系统的日期时间", retry_after=60)
     if state and state[0] < end - 7 * DAY_MS:
         logging.warning("监控已中断超过七天，本轮补查最近七天")
-    return read_window(pid, start, end)
+    return start
 
 
-def read_window(pid, start, end):
-    rows = list(fetch_records(pid, 7, start=start, end=end, require_complete=True))
-    # Busy contracts can hit the website's result cap. Split the time window to recover the earlier rows.
-    if len(rows) < 100:
-        return rows
-    if end - start < 60_000:
-        raise BinanceError("短时间成交过多，币安公开记录可能达到上限", retry_after=60)
-    middle = (start + end) // 2
-    return read_window(pid, start, middle) + read_window(pid, middle + 1, end)
+def history_windows(pid, start, end):
+    try:
+        rows = list(fetch_records(
+            pid, 7, start=start, end=end, require_complete=True,
+            split_at=60 if start < end else None,
+        ))
+    except HistoryWindowTooLarge:
+        if start >= end:
+            raise
+        middle = (start + end) // 2
+        yield from history_windows(pid, start, middle)
+        yield from history_windows(pid, middle + 1, end)
+    else:
+        yield end, rows
+
+
+def snapshot(db, pid, end):
+    return [row for _, rows in history_windows(pid, snapshot_start(db, pid, end), end) for row in rows]
 
 
 def save_snapshot(db, pid, end, records):
@@ -235,43 +246,59 @@ def action_label(row):
     return action
 
 
+def operation_label(row):
+    direction = {"BUY": "买入", "SELL": "卖出"}.get(row.get("side"))
+    position = {"LONG": "多仓", "SHORT": "空仓"}.get(row.get("positionSide"))
+    return direction + position if direction and position else action_label(row)
+
+
+def trade_symbol(row):
+    return " ".join(str(row.get("symbol") or "交易对未公开").split())
+
+
+def message_subject(rows, pid):
+    name = "熬鹰资本" if pid == DEFAULT_PORTFOLIO else "币安带单"
+    operations = list(dict.fromkeys(f"{trade_symbol(row)} {operation_label(row)}" for row in rows))
+    subject = f"{name}｜{'；'.join(operations[:2])}"
+    return subject + (f"（共 {len(rows)} 笔）" if len(rows) > 1 else "")
+
+
 def message_text(rows, pid):
     chunks = []
     for row in rows:
-        symbol = row.get("symbol") or "交易对未公开"
+        symbol = trade_symbol(row)
         price = row.get("avgPrice")
         qty = row.get("executedQty")
+        actual = operation_label(row)
+        action = action_label(row)
+        operation = f"{actual}（{action}）" if actual != action else actual
         chunks.append(
-            f"{symbol}｜{action_label(row)}\n"
+            f"{symbol}｜{operation}\n"
             f"成交均价 {price if price is not None else '未公开'}｜数量 {qty if qty is not None else '未公开'}\n"
             f"{beijing_label(order_timestamp(row))}（北京时间）"
         )
     return "\n\n".join(chunks) + "\n\n币安带单详情\n" + PROFILE + pid
 
 
-def send_pending(db, pid, send):
+def send_pending(db, pid, send, *, since=0, limit=BATCH_SIZE):
     with db:
         # Keep batches exclusive so a second running copy cannot claim the same queued events.
         db.execute("BEGIN IMMEDIATE")
         pending = db.execute("""
             SELECT fingerprint, trade FROM operations
-            WHERE portfolio = ? AND pending = 1 ORDER BY updated, fingerprint LIMIT ?
-        """, (pid, BATCH_SIZE)).fetchall()
+            WHERE portfolio = ? AND pending = 1 AND updated >= ?
+            ORDER BY updated DESC, fingerprint LIMIT ?
+        """, (pid, since, limit)).fetchall()
         if not pending:
             return
         rows = [json.loads(payload) for _, payload in pending]
-        name = "熬鹰资本" if pid == DEFAULT_PORTFOLIO else "币安带单"
-        first = rows[0]
-        detail = (
-            f"{first.get('symbol') or '新操作'} {action_label(first)}"
-            if len(rows) == 1 else f"{len(rows)} 条新操作"
-        )
-        result = send(f"{name}｜{detail}", message_text(rows, pid))
+        subject = message_subject(rows, pid)
+        result = send(subject, message_text(rows, pid))
         db.executemany(
             "UPDATE operations SET pending = 0 WHERE portfolio = ? AND fingerprint = ?",
             ((pid, fingerprint) for fingerprint, _ in pending),
         )
-    logging.info("%s，共 %d 条操作", result, len(rows))
+    logging.info("%s，%s", result, subject)
 
 
 def main():

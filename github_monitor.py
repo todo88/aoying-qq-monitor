@@ -7,11 +7,12 @@ import sqlite3
 import subprocess
 import time
 from contextlib import closing
+from itertools import islice
 from pathlib import Path
 
 from binance_alert import (
-    DEFAULT_PORTFOLIO, DAY_MS, now_ms, prepare_state, save_snapshot, send_pending,
-    set_up_sender, snapshot,
+    BATCH_SIZE, DEFAULT_PORTFOLIO, DAY_MS, fetch_records, history_windows, now_ms,
+    prepare_state, save_snapshot, send_pending, set_up_sender, snapshot, snapshot_start,
 )
 
 
@@ -19,6 +20,8 @@ STATE_BRANCH = "monitor-state"
 STATE_FILENAME = "monitor.sqlite3"
 CHECKPOINT_MS = 60 * 60_000
 RETENTION_MS = 14 * DAY_MS
+CATCHUP_BUDGET_SECONDS = 85
+HISTORY_EMAIL_LIMIT = 120
 
 
 def git(directory, *args, **options):
@@ -72,8 +75,8 @@ def run_cycle(db, pid, mode, send, persist):
         raise SystemExit("尚未建立监控基准，请先手动运行 test 模式")
 
     end = now_ms()
-    records = snapshot(db, pid, end)
     if mode == "test":
+        records = snapshot(db, pid, end) if state is None else list(islice(fetch_records(pid, 1), 1))
         logging.info("币安组合 %s 读取成功，本轮取得 %d 条公开记录。", pid, len(records))
         print(send("币安带单云端提醒测试", "你已收到 GitHub Actions 云端测试邮件。后续提醒将由云端任务发出。"))
         if state is None:
@@ -82,24 +85,50 @@ def run_cycle(db, pid, mode, send, persist):
             logging.info("云端监控基准已保存，下次定时运行起检查新记录。")
         return
 
-    before = db.total_changes
-    save_snapshot(db, pid, end, records)
-    changed = db.total_changes > before + 1
-    if changed or end - state[0] >= CHECKPOINT_MS:
-        with db:
-            db.execute(
-                "DELETE FROM operations WHERE portfolio = ? AND pending = 0 AND updated < ?",
-                (pid, end - RETENTION_MS),
-            )
-        # Publish pending records before any SMTP delivery.
-        persist()
-
-    for _ in range(5):
+    def deliver(since=0, limit=BATCH_SIZE, prefix=""):
         before = db.total_changes
-        send_pending(db, pid, send)
-        if db.total_changes == before:
+        send_pending(db, pid, lambda title, body: send(prefix + title, body), since=since, limit=limit)
+        if db.total_changes != before:
+            persist()
+
+    scan_started = time.monotonic()
+    checkpoint = state[0]
+    recent_start = end - DAY_MS
+    catching_up = checkpoint < recent_start
+    if catching_up:
+        # A short first pass can deliver recent trades while the older scan resumes from its own checkpoint.
+        latest = list(islice(fetch_records(pid, 1, start=recent_start, end=end), BATCH_SIZE))
+        before = db.total_changes
+        save_snapshot(db, pid, checkpoint, latest)
+        if db.total_changes > before + 1:
+            persist()
+        deliver(since=recent_start)
+
+    start = snapshot_start(db, pid, end)
+    segment_end = checkpoint
+    for segment_end, records in history_windows(pid, start, end):
+        before = db.total_changes
+        save_snapshot(db, pid, segment_end, records)
+        changed = db.total_changes > before + 1
+        if changed or segment_end - checkpoint >= CHECKPOINT_MS:
+            with db:
+                db.execute(
+                    "DELETE FROM operations WHERE portfolio = ? AND pending = 0 AND updated < ?",
+                    (pid, end - RETENTION_MS),
+                )
+            # Publish pending records before any SMTP delivery.
+            persist()
+            checkpoint = max(checkpoint, segment_end)
+        if segment_end < end and time.monotonic() - scan_started >= CATCHUP_BUDGET_SECONDS:
             break
+
+    if catching_up:
+        deliver(limit=HISTORY_EMAIL_LIMIT, prefix="【补查】")
+    else:
+        deliver()
+    if segment_end < end:
         persist()
+        raise SystemExit("历史积压已分段保存，下次运行会从已完成时段继续补查")
     logging.info("监控检查完成。")
 
 
